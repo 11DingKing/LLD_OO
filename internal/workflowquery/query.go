@@ -3,6 +3,7 @@ package workflowquery
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"time"
@@ -59,11 +60,36 @@ func List(ctx context.Context, db Queryer, filter Filter) (Page, error) {
 	}
 	page := Page{Items: items, Total: total}
 	if len(items) > limit {
-		page.NextCursor = items[limit-1].ID
+		last := items[limit-1]
+		page.NextCursor = encodeCursor(filter.Namespace, last.Namespace, last.ID)
 		page.Items = items[:limit]
 	}
 	return page, rows.Err()
 }
+
+func encodeCursor(filteredNamespace, namespace, id string) string {
+	if strings.TrimSpace(filteredNamespace) != "" {
+		return id
+	}
+	payload := namespace + "\x00" + id
+	return "v1." + base64.RawURLEncoding.EncodeToString([]byte(payload))
+}
+
+func decodeCursor(value string) (namespace, id string, composite bool, err error) {
+	if !strings.HasPrefix(value, "v1.") {
+		return "", value, false, nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(value, "v1."))
+	if err != nil {
+		return "", "", false, fmt.Errorf("invalid workflow cursor: %w", err)
+	}
+	parts := strings.SplitN(string(payload), "\x00", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false, fmt.Errorf("invalid workflow cursor")
+	}
+	return parts[0], parts[1], true, nil
+}
+
 func whereClause(filter Filter) (string, []any, error) {
 	if filter.Limit < 0 || filter.Limit > 500 {
 		return "", nil, fmt.Errorf("limit out of range")
@@ -81,7 +107,22 @@ func whereClause(filter Filter) (string, []any, error) {
 		add("owner=?", value)
 	}
 	if value := strings.TrimSpace(filter.AfterID); value != "" {
-		add("item_id>?", value)
+		namespace, id, composite, err := decodeCursor(value)
+		if err != nil {
+			return "", nil, err
+		}
+		if composite {
+			if strings.TrimSpace(filter.Namespace) != "" {
+				return "", nil, fmt.Errorf("composite cursor cannot be combined with namespace filter")
+			}
+			clauses = append(clauses, "(namespace>? OR (namespace=? AND item_id>?))")
+			args = append(args, namespace, namespace, id)
+		} else {
+			if strings.TrimSpace(filter.Namespace) == "" {
+				return "", nil, fmt.Errorf("legacy cursor requires namespace filter")
+			}
+			add("item_id>?", id)
+		}
 	}
 	if filter.UpdatedAfter != nil {
 		add("updated_at>=?", filter.UpdatedAfter.UTC().Format(time.RFC3339Nano))

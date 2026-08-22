@@ -14,6 +14,7 @@ import (
 var ErrCapacity = errors.New("capacity exceeded")
 var ErrConflict = errors.New("version conflict")
 var ErrInvalidState = errors.New("invalid plan state")
+var ErrIdempotencyConflict = errors.New("idempotency key payload conflict")
 
 type Service struct {
 	store *db.Store
@@ -62,6 +63,16 @@ func (s *Service) Reserve(ctx context.Context, op model.Operator, planID int64, 
 	}
 	var r model.Reservation
 	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT id,plan_id,vehicle_id,weight,status,idempotency_key FROM reservations WHERE plan_id=? AND idempotency_key=?`, planID, key).Scan(&r.ID, &r.PlanID, &r.VehicleID, &r.Weight, &r.Status, &r.IdempotencyKey)
+		if err == nil {
+			if r.VehicleID != vehicle || r.Weight != weight || r.Status != "confirmed" {
+				return ErrIdempotencyConflict
+			}
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		var cap, used int
 		var status string
 		if err := tx.QueryRowContext(ctx, `SELECT capacity,status FROM route_plans WHERE id=?`, planID).Scan(&cap, &status); err != nil {
@@ -75,20 +86,6 @@ func (s *Service) Reserve(ctx context.Context, op model.Operator, planID int64, 
 		}
 		if used+weight > cap {
 			return ErrCapacity
-		}
-		var existingID int64
-		err := tx.QueryRowContext(ctx, `SELECT id FROM reservations WHERE plan_id=? AND idempotency_key=?`, planID, key).Scan(&existingID)
-		if err == nil {
-			r.ID = existingID
-			r.PlanID = planID
-			r.VehicleID = vehicle
-			r.Weight = weight
-			r.Status = "confirmed"
-			r.IdempotencyKey = key
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO reservations(plan_id,vehicle_id,weight,status,idempotency_key) VALUES(?,?,?,?,?)`, planID, vehicle, weight, "confirmed", key)
 		if err != nil {

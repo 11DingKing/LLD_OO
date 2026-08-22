@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/11DingKing/LLD_OO/internal/db"
 	"github.com/11DingKing/LLD_OO/internal/model"
+	"golang.org/x/crypto/bcrypt"
 	"time"
 )
 
@@ -27,7 +28,7 @@ func (s *Service) Login(ctx context.Context, username, password string) (model.S
 	if err := s.store.DB.QueryRowContext(ctx, `SELECT id,password_hash,role,active FROM operators WHERE username=?`, username).Scan(&id, &hash, &role, &active); err != nil {
 		return model.Session{}, ErrUnauthorized
 	}
-	if !active || hash != password {
+	if !active || bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
 		return model.Session{}, ErrUnauthorized
 	}
 	var raw [18]byte

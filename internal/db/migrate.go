@@ -3,7 +3,10 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"golang.org/x/crypto/bcrypt"
+	"strings"
 )
 
 func (s *Store) Migrate(ctx context.Context) error {
@@ -32,6 +35,37 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return seedOperators(ctx, s.DB)
 }
 func seedOperators(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO operators(username,password_hash,role) VALUES('dispatcher','dispatcher','dispatcher'),('supervisor','supervisor','supervisor'),('auditor','auditor','auditor')`)
-	return err
+	seeds := []struct {
+		username string
+		password string
+		role     string
+	}{
+		{username: "dispatcher", password: "dispatcher", role: "dispatcher"},
+		{username: "supervisor", password: "supervisor", role: "supervisor"},
+		{username: "auditor", password: "auditor", role: "auditor"},
+	}
+	for _, seed := range seeds {
+		var current string
+		err := db.QueryRowContext(ctx, `SELECT password_hash FROM operators WHERE username=?`, seed.username).Scan(&current)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		exists := err == nil
+		if err == nil && strings.HasPrefix(current, "$2") {
+			continue
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(seed.password), bcrypt.DefaultCost)
+		if err != nil {
+			return fmt.Errorf("hash seed operator password: %w", err)
+		}
+		if !exists {
+			_, err = db.ExecContext(ctx, `INSERT INTO operators(username,password_hash,role) VALUES(?,?,?)`, seed.username, string(hash), seed.role)
+		} else {
+			_, err = db.ExecContext(ctx, `UPDATE operators SET password_hash=?,role=? WHERE username=?`, string(hash), seed.role, seed.username)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

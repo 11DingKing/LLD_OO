@@ -39,3 +39,29 @@ func TestListRejectsUnsafeLimit(t *testing.T) {
 		t.Fatal("unsafe limit accepted")
 	}
 }
+
+func TestListCompositeCursorDoesNotSkipOtherNamespaces(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE workflow_items(namespace TEXT,item_id TEXT,state TEXT,owner TEXT,version INTEGER,updated_at TEXT);INSERT INTO workflow_items VALUES('rail','z','active','alice',1,'2026-08-22T08:00:00Z'),('road','a','active','bob',1,'2026-08-22T08:01:00Z'),('road','b','active','bob',1,'2026-08-22T08:02:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := List(context.Background(), db, Filter{Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Items) != 1 || first.Items[0].Namespace != "rail" || first.NextCursor == "" {
+		t.Fatalf("first=%+v", first)
+	}
+	second, err := List(context.Background(), db, Filter{AfterID: first.NextCursor, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Items) != 2 || second.Items[0].Namespace != "road" || second.Items[0].ID != "a" || second.Items[1].ID != "b" {
+		t.Fatalf("second=%+v", second)
+	}
+}

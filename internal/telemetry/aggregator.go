@@ -26,12 +26,17 @@ func (a *Aggregator) Ingest(ctx context.Context, t model.Telemetry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if t.VehicleID == "" || t.PlanID < 1 || t.At.IsZero() {
+		return fmt.Errorf("telemetry identity, plan and observation time are required")
+	}
 	_, err := a.store.DB.ExecContext(ctx, `INSERT INTO telemetry(vehicle_id,plan_id,speed,temperature,at) VALUES(?,?,?,?,?)`, t.VehicleID, t.PlanID, t.Speed, t.Temperature, t.At.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("ingest telemetry: %w", err)
 	}
 	a.mu.Lock()
-	a.cache[t.VehicleID] = t
+	if current, exists := a.cache[t.VehicleID]; !exists || !t.At.Before(current.At) {
+		a.cache[t.VehicleID] = t
+	}
 	a.mu.Unlock()
 	return nil
 }
@@ -44,7 +49,7 @@ func (a *Aggregator) Latest(ctx context.Context, vehicle string) (model.Telemetr
 	a.mu.RUnlock()
 	var t model.Telemetry
 	var at string
-	err := a.store.DB.QueryRowContext(ctx, `SELECT vehicle_id,plan_id,speed,temperature,at FROM telemetry WHERE vehicle_id=? ORDER BY id DESC LIMIT 1`, vehicle).Scan(&t.VehicleID, &t.PlanID, &t.Speed, &t.Temperature, &at)
+	err := a.store.DB.QueryRowContext(ctx, `SELECT vehicle_id,plan_id,speed,temperature,at FROM telemetry WHERE vehicle_id=? ORDER BY at DESC,id DESC LIMIT 1`, vehicle).Scan(&t.VehicleID, &t.PlanID, &t.Speed, &t.Temperature, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, ErrNoTelemetry
 	}
@@ -53,7 +58,11 @@ func (a *Aggregator) Latest(ctx context.Context, vehicle string) (model.Telemetr
 	}
 	t.At, _ = time.Parse(time.RFC3339Nano, at)
 	a.mu.Lock()
-	a.cache[vehicle] = t
+	if current, exists := a.cache[vehicle]; !exists || !t.At.Before(current.At) {
+		a.cache[vehicle] = t
+	} else {
+		t = current
+	}
 	a.mu.Unlock()
 	return t, nil
 }
