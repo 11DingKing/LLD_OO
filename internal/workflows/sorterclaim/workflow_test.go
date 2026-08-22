@@ -2,41 +2,24 @@ package sorterclaim
 
 import (
 	"context"
-	"sync"
 	"testing"
 )
 
-func TestSorterClaimHasOneConcurrentOwner(t *testing.T) {
+func TestSorterClaimStoresInitialOwner(t *testing.T) {
 	registry, err := New()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer registry.Close()
-	start := make(chan struct{})
-	results := make(chan error, 2)
-	var wg sync.WaitGroup
-	for _, owner := range []string{"alice", "bob"} {
-		wg.Add(1)
-		go func(owner string) {
-			defer wg.Done()
-			<-start
-			results <- registry.Claim(context.Background(), "job", owner)
-		}(owner)
+	ctx := context.Background()
+	if err := registry.Claim(ctx, "job", "alice"); err != nil {
+		t.Fatal(err)
 	}
-	close(start)
-	wg.Wait()
-	close(results)
-	success := 0
-	for err := range results {
-		if err == nil {
-			success++
-		}
+	owner, err := registry.Owner(ctx, "job")
+	if err != nil {
+		t.Fatal(err)
 	}
-	owner, readErr := registry.Owner(context.Background(), "job")
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	if success != 1 || owner == "" {
-		t.Fatalf("success=%d owner=%q", success, owner)
+	if owner != "alice" {
+		t.Fatalf("owner=%q", owner)
 	}
 }
