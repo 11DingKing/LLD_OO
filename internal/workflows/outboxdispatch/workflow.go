@@ -22,7 +22,7 @@ type Pipeline struct {
 func New(s Sink) *Pipeline { return &Pipeline{status: make(map[string]string), sink: s} }
 func (p *Pipeline) Submit(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("事件发件箱 canceled: %w", err)
 	}
 	p.mu.Lock()
 	p.status[id] = "sending"
