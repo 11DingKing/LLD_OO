@@ -50,10 +50,38 @@ func TestClaimLeasePreventsConcurrentOwner(t *testing.T) {
 	if err != nil || len(second) != 0 {
 		t.Fatalf("second=%v err=%v", second, err)
 	}
-	if err = store.Acknowledge(ctx, "m1", "second"); !errors.Is(err, ErrClaimLost) {
+	if err = store.Acknowledge(ctx, "m1", "second", first[0].ClaimToken); !errors.Is(err, ErrClaimLost) {
 		t.Fatalf("wrong owner ack=%v", err)
 	}
-	if err = store.Acknowledge(ctx, "m1", "first"); err != nil {
+	if err = store.Acknowledge(ctx, "m1", "first", first[0].ClaimToken); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExpiredClaimRejectsStaleAcknowledgementFromReusedOwner(t *testing.T) {
+	now := time.Date(2026, 8, 22, 9, 0, 0, 0, time.UTC)
+	store, err := Open(t.TempDir()+"/claim-token.db", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if err := store.Enqueue(ctx, Message{ID: "m1", Topic: "events", Key: "reuse", Payload: "body"}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Claim(ctx, "stable-worker", 1, time.Minute)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+	now = now.Add(2 * time.Minute)
+	second, err := store.Claim(ctx, "stable-worker", 1, time.Minute)
+	if err != nil || len(second) != 1 || second[0].ClaimToken == first[0].ClaimToken {
+		t.Fatalf("second=%+v err=%v", second, err)
+	}
+	if err := store.Acknowledge(ctx, "m1", "stable-worker", first[0].ClaimToken); !errors.Is(err, ErrClaimLost) {
+		t.Fatalf("stale acknowledgement=%v", err)
+	}
+	if err := store.Acknowledge(ctx, "m1", "stable-worker", second[0].ClaimToken); err != nil {
 		t.Fatal(err)
 	}
 }

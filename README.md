@@ -10,14 +10,14 @@ The service exposes readiness, authenticated dispatch operations, incident intak
 
 ## Operational domains
 
-- Road network alerts atomically create recipient deliveries and roadside lamp commands, then track retry and acknowledgement state.
-- Rail intrusion monitoring joins sensor observations into durable detections and leases escalation delivery to workers.
+- Road network alerts atomically create recipient deliveries and roadside lamp commands, then fence each delivery attempt with a renewable claim token before recording retry or acknowledgement state.
+- Rail intrusion monitoring joins sensor observations into durable detections and leases escalation delivery to workers with per-claim fencing tokens.
 - Port coordination prevents berth overlap and advances ordered crane work before vessel departure.
-- Parcel hub intake reserves a sorting lane, records per-parcel routing outcomes and releases the lane only after the batch settles.
+- Parcel hub intake reserves a sorting lane, claims each parcel before routing, records per-parcel outcomes and releases the lane only after the batch settles.
 - Cold-chain monitoring records signed telemetry, opens and recovers temperature excursions, and blocks custody transfer until quality disposition.
 - Multimodal journeys reserve capacity across every leg in one transaction, enforce connection order and compensate unused holds on cancellation.
 
-Each domain owns explicit migrations, foreign keys, unique constraints and indexes. Integration tests use temporary SQLite databases and cover rollback, optimistic conflicts, state restoration after reopening a store, worker retry boundaries and invalid transitions.
+Each domain owns explicit migrations, foreign keys, unique constraints and indexes. Expiring outbox, scheduler, parcel-routing, road-delivery and rail-escalation claims carry random fencing tokens so a stale execution cannot acknowledge a later claim that reused the same worker name. Integration tests use temporary SQLite databases and cover rollback, optimistic conflicts, state restoration after reopening a store, worker retry boundaries and invalid transitions.
 
 ## Verification
 

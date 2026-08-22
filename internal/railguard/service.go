@@ -41,7 +41,7 @@ func (s *Service) Dispatch(ctx context.Context, detectionID, worker string) erro
 	}
 	detection, err := s.store.Detection(ctx, detectionID)
 	if err != nil {
-		_ = s.store.FinishEscalation(context.WithoutCancel(ctx), detectionID, worker, err)
+		_ = s.store.FinishEscalation(context.WithoutCancel(ctx), detectionID, worker, escalation.ClaimToken, err)
 		return err
 	}
 	sendErr := s.regulator.Notify(ctx, detection, escalation)
@@ -49,7 +49,7 @@ func (s *Service) Dispatch(ctx context.Context, detectionID, worker string) erro
 	if ctx.Err() != nil {
 		finishCtx = context.WithoutCancel(ctx)
 	}
-	if err := s.store.FinishEscalation(finishCtx, detectionID, worker, sendErr); err != nil {
+	if err := s.store.FinishEscalation(finishCtx, detectionID, worker, escalation.ClaimToken, sendErr); err != nil {
 		return errors.Join(sendErr, err)
 	}
 	if sendErr != nil {

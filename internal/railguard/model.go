@@ -36,6 +36,7 @@ type Escalation struct {
 	Status      string
 	Attempts    int
 	LeaseOwner  string
+	ClaimToken  string
 	LeaseUntil  time.Time
 	LastError   string
 }

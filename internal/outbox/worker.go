@@ -34,12 +34,12 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 			return delivered, err
 		}
 		if err := w.publisher.Publish(ctx, message.Topic, message.Key, message.Payload); err != nil {
-			if retryErr := w.store.Retry(ctx, message.ID, w.owner, err, w.backoff*time.Duration(message.Attempts)); retryErr != nil {
+			if retryErr := w.store.Retry(ctx, message.ID, w.owner, message.ClaimToken, err, w.backoff*time.Duration(message.Attempts)); retryErr != nil {
 				return delivered, fmt.Errorf("publish=%v retry=%w", err, retryErr)
 			}
 			continue
 		}
-		if err := w.store.Acknowledge(ctx, message.ID, w.owner); err != nil {
+		if err := w.store.Acknowledge(ctx, message.ID, w.owner, message.ClaimToken); err != nil {
 			return delivered, err
 		}
 		delivered++

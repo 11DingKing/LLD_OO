@@ -37,8 +37,10 @@ type Delivery struct {
 	Channel      string
 	Recipient    string
 	Status       string
+	ClaimToken   string
 	Attempts     int
 	Acknowledged time.Time
+	ClaimedUntil time.Time
 	LastError    string
 }
 

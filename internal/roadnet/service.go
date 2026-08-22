@@ -43,9 +43,12 @@ func (s *Service) Deliver(ctx context.Context, alertID, channel, recipient strin
 	if alert.Status != "active" || !alert.ExpiresAt.After(time.Now().UTC()) {
 		return ErrAlertConflict
 	}
-	target := Delivery{AlertID: alertID, Channel: channel, Recipient: recipient}
+	target, err := s.store.ClaimDelivery(ctx, alertID, channel, recipient, time.Minute)
+	if err != nil {
+		return err
+	}
 	deliveryErr := s.notifier.Send(ctx, alert, target)
-	if err := s.store.RecordDelivery(ctx, alertID, channel, recipient, deliveryErr); err != nil {
+	if err := s.store.RecordDelivery(ctx, alertID, channel, recipient, target.ClaimToken, deliveryErr); err != nil {
 		return errors.Join(deliveryErr, err)
 	}
 	if deliveryErr != nil {

@@ -18,8 +18,9 @@ type Batch struct {
 	CreatedAt, CompletedAt                time.Time
 }
 type Parcel struct {
-	ID, BatchID, PostalCode, Service, Status, Route, LastError string
-	Attempts                                                   int
+	ID, BatchID, PostalCode, Service, Status, Route, ClaimToken, LastError string
+	Attempts                                                               int
+	ClaimedUntil                                                           time.Time
 }
 type RouteDecision struct {
 	Route     string

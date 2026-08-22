@@ -2,7 +2,9 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	_ "github.com/mattn/go-sqlite3"
@@ -20,9 +22,9 @@ type Store struct {
 	now func() time.Time
 }
 type Job struct {
-	ID, Kind, Payload, Status, Owner, LastError string
-	Attempts, MaxAttempts                       int
-	RunAt, LockedUntil, CompletedAt             time.Time
+	ID, Kind, Payload, Status, Owner, ClaimToken, LastError string
+	Attempts, MaxAttempts                                   int
+	RunAt, LockedUntil, CompletedAt                         time.Time
 }
 
 func Open(path string, now func() time.Time) (*Store, error) {
@@ -34,8 +36,12 @@ func Open(path string, now func() time.Time) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS scheduled_jobs(id TEXT PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,owner TEXT NOT NULL,attempts INTEGER NOT NULL,max_attempts INTEGER NOT NULL,run_at TEXT NOT NULL,locked_until TEXT NOT NULL,last_error TEXT NOT NULL,completed_at TEXT NOT NULL);CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_jobs(status,run_at,locked_until)`)
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS scheduled_jobs(id TEXT PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,owner TEXT NOT NULL,claim_token TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL,max_attempts INTEGER NOT NULL,run_at TEXT NOT NULL,locked_until TEXT NOT NULL,last_error TEXT NOT NULL,completed_at TEXT NOT NULL);CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_jobs(status,run_at,locked_until)`)
 	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = ensureSchedulerColumn(db, "claim_token", `ALTER TABLE scheduled_jobs ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -82,7 +88,11 @@ func (s *Store) Reserve(ctx context.Context, owner string, limit int, lockFor ti
 	rows.Close()
 	jobs := []Job{}
 	for _, id := range ids {
-		result, err := tx.ExecContext(ctx, `UPDATE scheduled_jobs SET status='running',owner=?,attempts=attempts+1,locked_until=? WHERE id=? AND (status='pending' OR locked_until<=?)`, owner, formatScheduleTime(until), id, formatScheduleTime(now))
+		token, err := newSchedulerToken()
+		if err != nil {
+			return nil, err
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE scheduled_jobs SET status='running',owner=?,claim_token=?,attempts=attempts+1,locked_until=? WHERE id=? AND (status='pending' OR locked_until<=?)`, owner, token, formatScheduleTime(until), id, formatScheduleTime(now))
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +100,7 @@ func (s *Store) Reserve(ctx context.Context, owner string, limit int, lockFor ti
 		if changed != 1 {
 			continue
 		}
-		job, err := scanJob(tx.QueryRowContext(ctx, `SELECT id,kind,payload,status,owner,attempts,max_attempts,run_at,locked_until,last_error,completed_at FROM scheduled_jobs WHERE id=?`, id))
+		job, err := scanJob(tx.QueryRowContext(ctx, `SELECT id,kind,payload,status,owner,claim_token,attempts,max_attempts,run_at,locked_until,last_error,completed_at FROM scheduled_jobs WHERE id=?`, id))
 		if err != nil {
 			return nil, err
 		}
@@ -101,13 +111,13 @@ func (s *Store) Reserve(ctx context.Context, owner string, limit int, lockFor ti
 	}
 	return jobs, nil
 }
-func (s *Store) Complete(ctx context.Context, id, owner string) error {
-	return s.finish(ctx, id, owner, "complete", "", time.Time{})
+func (s *Store) Complete(ctx context.Context, id, owner, token string) error {
+	return s.finish(ctx, id, owner, token, "complete", "", time.Time{})
 }
-func (s *Store) Fail(ctx context.Context, id, owner string, cause error, retryAt time.Time) error {
+func (s *Store) Fail(ctx context.Context, id, owner, token string, cause error, retryAt time.Time) error {
 	status := "pending"
 	var attempts, max int
-	if err := s.db.QueryRowContext(ctx, `SELECT attempts,max_attempts FROM scheduled_jobs WHERE id=? AND owner=? AND status='running'`, id, owner).Scan(&attempts, &max); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT attempts,max_attempts FROM scheduled_jobs WHERE id=? AND owner=? AND claim_token=? AND status='running'`, id, owner, token).Scan(&attempts, &max); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrOwnership
 		}
@@ -116,9 +126,9 @@ func (s *Store) Fail(ctx context.Context, id, owner string, cause error, retryAt
 	if attempts >= max {
 		status = "failed"
 	}
-	return s.finish(ctx, id, owner, status, cause.Error(), retryAt)
+	return s.finish(ctx, id, owner, token, status, cause.Error(), retryAt)
 }
-func (s *Store) finish(ctx context.Context, id, owner, status, lastError string, retryAt time.Time) error {
+func (s *Store) finish(ctx context.Context, id, owner, token, status, lastError string, retryAt time.Time) error {
 	completed := ""
 	runAt := retryAt.UTC()
 	if status == "complete" {
@@ -127,7 +137,7 @@ func (s *Store) finish(ctx context.Context, id, owner, status, lastError string,
 	if runAt.IsZero() {
 		runAt = s.now().UTC()
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE scheduled_jobs SET status=?,owner='',locked_until='',last_error=?,run_at=?,completed_at=? WHERE id=? AND owner=? AND status='running'`, status, lastError, formatScheduleTime(runAt), completed, id, owner)
+	result, err := s.db.ExecContext(ctx, `UPDATE scheduled_jobs SET status=?,owner='',claim_token='',locked_until='',last_error=?,run_at=?,completed_at=? WHERE id=? AND owner=? AND claim_token=? AND status='running'`, status, lastError, formatScheduleTime(runAt), completed, id, owner, token)
 	if err != nil {
 		return err
 	}
@@ -138,7 +148,7 @@ func (s *Store) finish(ctx context.Context, id, owner, status, lastError string,
 	return nil
 }
 func (s *Store) Get(ctx context.Context, id string) (Job, error) {
-	job, err := scanJob(s.db.QueryRowContext(ctx, `SELECT id,kind,payload,status,owner,attempts,max_attempts,run_at,locked_until,last_error,completed_at FROM scheduled_jobs WHERE id=?`, id))
+	job, err := scanJob(s.db.QueryRowContext(ctx, `SELECT id,kind,payload,status,owner,claim_token,attempts,max_attempts,run_at,locked_until,last_error,completed_at FROM scheduled_jobs WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
@@ -150,7 +160,7 @@ type rowScanner interface{ Scan(...any) error }
 func scanJob(row rowScanner) (Job, error) {
 	var job Job
 	var runAt, locked, completed string
-	if err := row.Scan(&job.ID, &job.Kind, &job.Payload, &job.Status, &job.Owner, &job.Attempts, &job.MaxAttempts, &runAt, &locked, &job.LastError, &completed); err != nil {
+	if err := row.Scan(&job.ID, &job.Kind, &job.Payload, &job.Status, &job.Owner, &job.ClaimToken, &job.Attempts, &job.MaxAttempts, &runAt, &locked, &job.LastError, &completed); err != nil {
 		return Job{}, err
 	}
 	job.RunAt, _ = time.Parse(time.RFC3339Nano, runAt)
@@ -159,3 +169,36 @@ func scanJob(row rowScanner) (Job, error) {
 	return job, nil
 }
 func formatScheduleTime(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) }
+
+func newSchedulerToken() (string, error) {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", fmt.Errorf("create scheduler claim token: %w", err)
+	}
+	return hex.EncodeToString(value[:]), nil
+}
+
+func ensureSchedulerColumn(db *sql.DB, name, statement string) error {
+	rows, err := db.Query(`PRAGMA table_info(scheduled_jobs)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var column, kind string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err := rows.Scan(&cid, &column, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if column == name {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec(statement)
+	return err
+}

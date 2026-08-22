@@ -2,7 +2,9 @@ package railguard
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -28,7 +30,7 @@ func Open(path string, now func() time.Time) (*Store, error) {
 	for _, statement := range []string{
 		`CREATE TABLE IF NOT EXISTS rail_detections(id TEXT PRIMARY KEY,section TEXT NOT NULL,object_class TEXT NOT NULL,status TEXT NOT NULL,risk INTEGER NOT NULL,version INTEGER NOT NULL,first_seen_at TEXT NOT NULL,last_seen_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS rail_observations(detection_id TEXT NOT NULL,sensor_id TEXT NOT NULL,kind TEXT NOT NULL,confidence REAL NOT NULL,observed_at TEXT NOT NULL,PRIMARY KEY(detection_id,sensor_id),FOREIGN KEY(detection_id) REFERENCES rail_detections(id) ON DELETE CASCADE)`,
-		`CREATE TABLE IF NOT EXISTS rail_escalations(detection_id TEXT PRIMARY KEY,team TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL,lease_owner TEXT NOT NULL,lease_until TEXT NOT NULL,last_error TEXT NOT NULL,FOREIGN KEY(detection_id) REFERENCES rail_detections(id) ON DELETE CASCADE)`,
+		`CREATE TABLE IF NOT EXISTS rail_escalations(detection_id TEXT PRIMARY KEY,team TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL,lease_owner TEXT NOT NULL,claim_token TEXT NOT NULL DEFAULT '',lease_until TEXT NOT NULL,last_error TEXT NOT NULL,FOREIGN KEY(detection_id) REFERENCES rail_detections(id) ON DELETE CASCADE)`,
 		`CREATE INDEX IF NOT EXISTS idx_rail_open ON rail_detections(section,status,risk DESC,last_seen_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_rail_escalation_due ON rail_escalations(status,lease_until)`,
 	} {
@@ -36,6 +38,10 @@ func Open(path string, now func() time.Time) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("migrate rail guard: %w", err)
 		}
+	}
+	if err := ensureRailColumn(db, "claim_token", `ALTER TABLE rail_escalations ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate rail claim token: %w", err)
 	}
 	return &Store{db: db, now: now}, nil
 }
@@ -73,7 +79,7 @@ func (s *Store) CreateDetection(ctx context.Context, input DetectionInput, team 
 			return fmt.Errorf("insert rail observation: %w", err)
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO rail_escalations(detection_id,team,status,attempts,lease_owner,lease_until,last_error) VALUES(?,?,'pending',0,'','','')`, input.ID, team)
+	_, err = tx.ExecContext(ctx, `INSERT INTO rail_escalations(detection_id,team,status,attempts,lease_owner,claim_token,lease_until,last_error) VALUES(?,?,'pending',0,'','','','')`, input.ID, team)
 	if err != nil {
 		return fmt.Errorf("schedule rail escalation: %w", err)
 	}
@@ -85,7 +91,11 @@ func (s *Store) ClaimEscalation(ctx context.Context, detectionID, owner string, 
 		return Escalation{}, errors.New("owner and lease duration are required")
 	}
 	now, until := s.now().UTC(), s.now().UTC().Add(leaseFor)
-	result, err := s.db.ExecContext(ctx, `UPDATE rail_escalations SET status='sending',attempts=attempts+1,lease_owner=?,lease_until=? WHERE detection_id=? AND (status='pending' OR (status='sending' AND lease_until<=?))`, owner, railTime(until), detectionID, railTime(now))
+	token, err := newRailToken()
+	if err != nil {
+		return Escalation{}, err
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE rail_escalations SET status='sending',attempts=attempts+1,lease_owner=?,claim_token=?,lease_until=? WHERE detection_id=? AND (status='pending' OR (status='sending' AND lease_until<=?))`, owner, token, railTime(until), detectionID, railTime(now))
 	if err != nil {
 		return Escalation{}, err
 	}
@@ -96,12 +106,12 @@ func (s *Store) ClaimEscalation(ctx context.Context, detectionID, owner string, 
 	return s.Escalation(ctx, detectionID)
 }
 
-func (s *Store) FinishEscalation(ctx context.Context, detectionID, owner string, sendErr error) error {
+func (s *Store) FinishEscalation(ctx context.Context, detectionID, owner, token string, sendErr error) error {
 	status, lastError := "sent", ""
 	if sendErr != nil {
 		status, lastError = "pending", sendErr.Error()
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE rail_escalations SET status=?,lease_owner='',lease_until='',last_error=? WHERE detection_id=? AND status='sending' AND lease_owner=?`, status, lastError, detectionID, owner)
+	result, err := s.db.ExecContext(ctx, `UPDATE rail_escalations SET status=?,lease_owner='',claim_token='',lease_until='',last_error=? WHERE detection_id=? AND status='sending' AND lease_owner=? AND claim_token=?`, status, lastError, detectionID, owner, token)
 	if err != nil {
 		return err
 	}
@@ -126,7 +136,7 @@ func (s *Store) Resolve(ctx context.Context, detectionID string, expectedVersion
 	if changed != 1 {
 		return ErrAlreadyResolved
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rail_escalations SET status=CASE WHEN status='sent' THEN status ELSE 'cancelled' END,lease_owner='',lease_until='' WHERE detection_id=?`, detectionID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE rail_escalations SET status=CASE WHEN status='sent' THEN status ELSE 'cancelled' END,lease_owner='',claim_token='',lease_until='' WHERE detection_id=?`, detectionID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -164,7 +174,7 @@ func (s *Store) Detection(ctx context.Context, id string) (Detection, error) {
 func (s *Store) Escalation(ctx context.Context, id string) (Escalation, error) {
 	var escalation Escalation
 	var until string
-	err := s.db.QueryRowContext(ctx, `SELECT detection_id,team,status,attempts,lease_owner,lease_until,last_error FROM rail_escalations WHERE detection_id=?`, id).Scan(&escalation.DetectionID, &escalation.Team, &escalation.Status, &escalation.Attempts, &escalation.LeaseOwner, &until, &escalation.LastError)
+	err := s.db.QueryRowContext(ctx, `SELECT detection_id,team,status,attempts,lease_owner,claim_token,lease_until,last_error FROM rail_escalations WHERE detection_id=?`, id).Scan(&escalation.DetectionID, &escalation.Team, &escalation.Status, &escalation.Attempts, &escalation.LeaseOwner, &escalation.ClaimToken, &until, &escalation.LastError)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Escalation{}, ErrDetectionNotFound
 	}
@@ -203,4 +213,37 @@ func railTime(value time.Time) string {
 		return ""
 	}
 	return value.UTC().Format(time.RFC3339Nano)
+}
+
+func newRailToken() (string, error) {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", fmt.Errorf("create escalation claim token: %w", err)
+	}
+	return hex.EncodeToString(value[:]), nil
+}
+
+func ensureRailColumn(db *sql.DB, name, statement string) error {
+	rows, err := db.Query(`PRAGMA table_info(rail_escalations)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var column, kind string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err := rows.Scan(&cid, &column, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if column == name {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec(statement)
+	return err
 }

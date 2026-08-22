@@ -30,7 +30,7 @@ func (s *Service) ProcessNext(ctx context.Context, batchID string) error {
 	if routeErr != nil && parcel.Attempts+1 >= s.maxAttempts {
 		decision.Retryable = false
 	}
-	if err := s.store.RecordDecision(ctx, parcel.ID, decision, routeErr); err != nil {
+	if err := s.store.RecordDecision(ctx, parcel.ID, parcel.ClaimToken, decision, routeErr); err != nil {
 		return errors.Join(routeErr, err)
 	}
 	if routeErr != nil {

@@ -2,7 +2,9 @@ package parcelhub
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	_ "github.com/mattn/go-sqlite3"
@@ -23,10 +25,19 @@ func Open(path string, now func() time.Time) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	for _, q := range []string{`CREATE TABLE IF NOT EXISTS parcel_batches(id TEXT PRIMARY KEY,hub TEXT NOT NULL,status TEXT NOT NULL,lane TEXT NOT NULL,owner TEXT NOT NULL,parcel_count INTEGER NOT NULL,routed_count INTEGER NOT NULL,failed_count INTEGER NOT NULL,version INTEGER NOT NULL,created_at TEXT NOT NULL,completed_at TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS parcel_items(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,postal_code TEXT NOT NULL,service TEXT NOT NULL,status TEXT NOT NULL,route TEXT NOT NULL,attempts INTEGER NOT NULL,last_error TEXT NOT NULL,FOREIGN KEY(batch_id) REFERENCES parcel_batches(id) ON DELETE CASCADE)`, `CREATE TABLE IF NOT EXISTS parcel_lane_leases(hub TEXT NOT NULL,lane TEXT NOT NULL,batch_id TEXT NOT NULL,owner TEXT NOT NULL,acquired_at TEXT NOT NULL,PRIMARY KEY(hub,lane),UNIQUE(batch_id),FOREIGN KEY(batch_id) REFERENCES parcel_batches(id) ON DELETE CASCADE)`, `CREATE INDEX IF NOT EXISTS idx_parcel_pending ON parcel_items(batch_id,status,attempts)`, `CREATE INDEX IF NOT EXISTS idx_parcel_batch_status ON parcel_batches(hub,status,created_at)`} {
+	for _, q := range []string{`CREATE TABLE IF NOT EXISTS parcel_batches(id TEXT PRIMARY KEY,hub TEXT NOT NULL,status TEXT NOT NULL,lane TEXT NOT NULL,owner TEXT NOT NULL,parcel_count INTEGER NOT NULL,routed_count INTEGER NOT NULL,failed_count INTEGER NOT NULL,version INTEGER NOT NULL,created_at TEXT NOT NULL,completed_at TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS parcel_items(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,postal_code TEXT NOT NULL,service TEXT NOT NULL,status TEXT NOT NULL,route TEXT NOT NULL,claim_token TEXT NOT NULL DEFAULT '',claimed_until TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL,last_error TEXT NOT NULL,FOREIGN KEY(batch_id) REFERENCES parcel_batches(id) ON DELETE CASCADE)`, `CREATE TABLE IF NOT EXISTS parcel_lane_leases(hub TEXT NOT NULL,lane TEXT NOT NULL,batch_id TEXT NOT NULL,owner TEXT NOT NULL,acquired_at TEXT NOT NULL,PRIMARY KEY(hub,lane),UNIQUE(batch_id),FOREIGN KEY(batch_id) REFERENCES parcel_batches(id) ON DELETE CASCADE)`, `CREATE INDEX IF NOT EXISTS idx_parcel_pending ON parcel_items(batch_id,status,attempts)`, `CREATE INDEX IF NOT EXISTS idx_parcel_batch_status ON parcel_batches(hub,status,created_at)`} {
 		if _, err := db.Exec(q); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("migrate parcel hub: %w", err)
+		}
+	}
+	for _, migration := range []struct{ name, statement string }{
+		{"claim_token", `ALTER TABLE parcel_items ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''`},
+		{"claimed_until", `ALTER TABLE parcel_items ADD COLUMN claimed_until TEXT NOT NULL DEFAULT ''`},
+	} {
+		if err := ensureParcelColumn(db, migration.name, migration.statement); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate parcel claim: %w", err)
 		}
 	}
 	return &Store{db: db, now: now}, nil
@@ -54,7 +65,7 @@ func (s *Store) Intake(ctx context.Context, intake Intake, owner string) error {
 		return errors.Join(ErrLaneBusy, err)
 	}
 	for _, parcel := range intake.Parcels {
-		_, err = tx.ExecContext(ctx, `INSERT INTO parcel_items(id,batch_id,postal_code,service,status,route,attempts,last_error)VALUES(?,?,?,?,?,'',0,'')`, parcel.ID, intake.Batch.ID, parcel.PostalCode, parcel.Service, "pending")
+		_, err = tx.ExecContext(ctx, `INSERT INTO parcel_items(id,batch_id,postal_code,service,status,route,claim_token,claimed_until,attempts,last_error)VALUES(?,?,?,?,?,'','','',0,'')`, parcel.ID, intake.Batch.ID, parcel.PostalCode, parcel.Service, "pending")
 		if err != nil {
 			return fmt.Errorf("insert parcel: %w", err)
 		}
@@ -62,24 +73,55 @@ func (s *Store) Intake(ctx context.Context, intake Intake, owner string) error {
 	return tx.Commit()
 }
 func (s *Store) Next(ctx context.Context, batchID string) (Parcel, error) {
-	var p Parcel
-	err := s.db.QueryRowContext(ctx, `SELECT id,batch_id,postal_code,service,status,route,attempts,last_error FROM parcel_items WHERE batch_id=? AND status IN('pending','retry') ORDER BY attempts,id LIMIT 1`, batchID).Scan(&p.ID, &p.BatchID, &p.PostalCode, &p.Service, &p.Status, &p.Route, &p.Attempts, &p.LastError)
+	now := s.now().UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Parcel{}, err
+	}
+	defer tx.Rollback()
+	var id string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM parcel_items WHERE batch_id=? AND (status IN('pending','retry') OR (status='routing' AND claimed_until<=?)) ORDER BY attempts,id LIMIT 1`, batchID, parcelTime(now)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Parcel{}, ErrBatchMissing
 	}
-	return p, err
+	if err != nil {
+		return Parcel{}, err
+	}
+	token, err := newParcelToken()
+	if err != nil {
+		return Parcel{}, err
+	}
+	until := now.Add(5 * time.Minute)
+	result, err := tx.ExecContext(ctx, `UPDATE parcel_items SET status='routing',claim_token=?,claimed_until=? WHERE id=? AND (status IN('pending','retry') OR (status='routing' AND claimed_until<=?))`, token, parcelTime(until), id, parcelTime(now))
+	if err != nil {
+		return Parcel{}, err
+	}
+	changed, _ := result.RowsAffected()
+	if changed != 1 {
+		return Parcel{}, ErrRouteConflict
+	}
+	var p Parcel
+	var claimed string
+	if err := tx.QueryRowContext(ctx, `SELECT id,batch_id,postal_code,service,status,route,claim_token,claimed_until,attempts,last_error FROM parcel_items WHERE id=?`, id).Scan(&p.ID, &p.BatchID, &p.PostalCode, &p.Service, &p.Status, &p.Route, &p.ClaimToken, &claimed, &p.Attempts, &p.LastError); err != nil {
+		return Parcel{}, err
+	}
+	p.ClaimedUntil, _ = time.Parse(time.RFC3339Nano, claimed)
+	if err := tx.Commit(); err != nil {
+		return Parcel{}, err
+	}
+	return p, nil
 }
-func (s *Store) RecordDecision(ctx context.Context, parcelID string, decision RouteDecision, decisionErr error) error {
+func (s *Store) RecordDecision(ctx context.Context, parcelID, token string, decision RouteDecision, decisionErr error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var batchID, status string
-	if err := tx.QueryRowContext(ctx, `SELECT batch_id,status FROM parcel_items WHERE id=?`, parcelID).Scan(&batchID, &status); err != nil {
+	var batchID, status, currentToken string
+	if err := tx.QueryRowContext(ctx, `SELECT batch_id,status,claim_token FROM parcel_items WHERE id=?`, parcelID).Scan(&batchID, &status, &currentToken); err != nil {
 		return err
 	}
-	if status != "pending" && status != "retry" {
+	if status != "routing" || currentToken != token || token == "" {
 		return ErrRouteConflict
 	}
 	next := "routed"
@@ -94,7 +136,7 @@ func (s *Store) RecordDecision(ctx context.Context, parcelID string, decision Ro
 			next = "failed"
 		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE parcel_items SET status=?,route=?,attempts=attempts+1,last_error=? WHERE id=? AND status=?`, next, route, lastError, parcelID, status)
+	result, err := tx.ExecContext(ctx, `UPDATE parcel_items SET status=?,route=?,claim_token='',claimed_until='',attempts=attempts+1,last_error=? WHERE id=? AND status='routing' AND claim_token=?`, next, route, lastError, parcelID, token)
 	if err != nil {
 		return err
 	}
@@ -122,7 +164,7 @@ func (s *Store) Complete(ctx context.Context, batchID, owner string) error {
 	}
 	defer tx.Rollback()
 	var remaining int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM parcel_items WHERE batch_id=? AND status IN('pending','retry')`, batchID).Scan(&remaining); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM parcel_items WHERE batch_id=? AND status IN('pending','retry','routing')`, batchID).Scan(&remaining); err != nil {
 		return err
 	}
 	if remaining != 0 {
@@ -168,4 +210,41 @@ func parcelTime(v time.Time) string {
 		return ""
 	}
 	return v.UTC().Format(time.RFC3339Nano)
+}
+
+func newParcelToken() (string, error) {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", fmt.Errorf("create parcel claim token: %w", err)
+	}
+	return hex.EncodeToString(value[:]), nil
+}
+
+func ensureParcelColumn(db *sql.DB, name, statement string) error {
+	rows, err := db.Query(`PRAGMA table_info(parcel_items)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid int
+		var column, kind string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err := rows.Scan(&cid, &column, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		if column == name {
+			return rows.Close()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	_, err = db.Exec(statement)
+	return err
 }
