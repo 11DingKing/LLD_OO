@@ -1,6 +1,6 @@
 # LLD_OO Transport Intelligence
 
-LLD_OO is a Go service for coordinated rail, road, waterway, aviation and parcel operations. It manages route plans, capacity reservations, telemetry, incidents, audit events and operator sessions through a transactional SQLite store.
+LLD_OO is a Go service for coordinated rail, road, waterway, aviation, cold-chain and parcel operations. It manages route plans, capacity reservations, telemetry, incidents, audit events and operator sessions through transactional SQLite stores.
 
 ## Run
 
@@ -8,6 +8,20 @@ LLD_OO is a Go service for coordinated rail, road, waterway, aviation and parcel
 
 The service exposes readiness, authenticated dispatch operations, incident intake and graceful worker shutdown.
 
+## Operational domains
+
+- Road network alerts atomically create recipient deliveries and roadside lamp commands, then track retry and acknowledgement state.
+- Rail intrusion monitoring joins sensor observations into durable detections and leases escalation delivery to workers.
+- Port coordination prevents berth overlap and advances ordered crane work before vessel departure.
+- Parcel hub intake reserves a sorting lane, records per-parcel routing outcomes and releases the lane only after the batch settles.
+- Cold-chain monitoring records signed telemetry, opens and recovers temperature excursions, and blocks custody transfer until quality disposition.
+- Multimodal journeys reserve capacity across every leg in one transaction, enforce connection order and compensate unused holds on cancellation.
+
+Each domain owns explicit migrations, foreign keys, unique constraints and indexes. Integration tests use temporary SQLite databases and cover rollback, optimistic conflicts, state restoration after reopening a store, worker retry boundaries and invalid transitions.
+
+## Verification
+
+Run `GOTOOLCHAIN=local go test ./... -count=1`, `GOTOOLCHAIN=local go test -race ./... -count=1`, `GOTOOLCHAIN=local go vet ./...` and `GOTOOLCHAIN=local go build ./...` before deployment. The root `Dockerfile` builds the `cmd/server` entry point and persists the primary API database beneath `/var/lib/lldoo`.
 
 
 ## Durable workflow boundaries
