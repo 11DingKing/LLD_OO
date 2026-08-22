@@ -2,19 +2,44 @@ package parcelroute
 
 import (
 	"context"
+	"errors"
 	"testing"
-	"time"
 )
 
-func TestParcelRouteHealthyWorkflow(t *testing.T) {
-	a := AuditFunc(func(context.Context, string) error { return nil })
-	c := New(a)
-	c.Seed("job", "ops")
-	if err := c.Confirm(context.Background(), "job"); err != nil {
+func TestParcelRouteAuditControlsDurableTransition(t *testing.T) {
+	ctx := context.Background()
+	auditErr := errors.New("audit unavailable")
+	c, err := New(AuditFunc(func(context.Context, string) error { return auditErr }))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := c.Get("job"); got.Status != "confirmed" {
-		t.Fatalf("state=%+v", got)
+	defer c.Close()
+	if err := c.Seed(ctx, "job", "ops"); err != nil {
+		t.Fatal(err)
 	}
-	_ = time.Second
+	if err := c.Confirm(ctx, "job"); !errors.Is(err, ErrRejected) {
+		t.Fatalf("confirm error=%v", err)
+	}
+	got, err := c.Get(ctx, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "reserved" || len(got.History) != 1 {
+		t.Fatalf("rejected audit changed state: %+v", got)
+	}
+	ok, err := New(AuditFunc(func(context.Context, string) error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ok.Close()
+	if err := ok.Seed(ctx, "next", "ops"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ok.Confirm(ctx, "next"); err != nil {
+		t.Fatal(err)
+	}
+	confirmed, _ := ok.Get(ctx, "next")
+	if confirmed.Status != "confirmed" {
+		t.Fatalf("confirmed state=%s", confirmed.Status)
+	}
 }

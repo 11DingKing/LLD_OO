@@ -4,54 +4,54 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 )
 
-var ErrRejected = errors.New("快件路由 rejected")
+var ErrRejected = errors.New("包裹路由被拒绝")
 
 type Auditor interface {
 	Record(context.Context, string) error
 }
-type State struct {
-	Status  string
-	Owner   string
-	History []string
+type Repository interface {
+	Seed(context.Context, string, string) error
+	Get(context.Context, string) (State, error)
+	Confirm(context.Context, string) error
+	Close() error
 }
 type Coordinator struct {
-	mu    sync.Mutex
-	state map[string]State
-	audit Auditor
+	repository Repository
+	audit      Auditor
 }
 
-func New(a Auditor) *Coordinator { return &Coordinator{state: make(map[string]State), audit: a} }
-func (c *Coordinator) Seed(id, owner string) {
-	c.mu.Lock()
-	c.state[id] = State{Status: "reserved", Owner: owner, History: []string{"reserved"}}
-	c.mu.Unlock()
+func New(audit Auditor) (*Coordinator, error) {
+	repository, err := openRepository()
+	if err != nil {
+		return nil, err
+	}
+	return &Coordinator{repository: repository, audit: audit}, nil
+}
+func NewWithRepository(repository Repository, audit Auditor) *Coordinator {
+	return &Coordinator{repository: repository, audit: audit}
+}
+func (c *Coordinator) Close() error { return c.repository.Close() }
+func (c *Coordinator) Seed(ctx context.Context, id, owner string) error {
+	return c.repository.Seed(ctx, id, owner)
+}
+func (c *Coordinator) Get(ctx context.Context, id string) (State, error) {
+	return c.repository.Get(ctx, id)
 }
 func (c *Coordinator) Confirm(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	current, ok := c.state[id]
-	if !ok || current.Status != "reserved" {
-		return fmt.Errorf("%w: state", ErrRejected)
-	}
-	staged := current
-	staged.Status = "confirmed"
-	staged.History = append(append([]string(nil), current.History...), "confirmed")
 	if err := c.audit.Record(ctx, id); err != nil {
 		return fmt.Errorf("%w: audit: %v", ErrRejected, err)
 	}
-	c.state[id] = staged
+	if err := c.repository.Confirm(ctx, id); err != nil {
+		return fmt.Errorf("%w: persist: %v", ErrRejected, err)
+	}
 	return nil
 }
-func (c *Coordinator) Get(id string) State {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s := c.state[id]
-	s.History = append([]string(nil), s.History...)
-	return s
-}
+
+type AuditFunc func(context.Context, string) error
+
+func (f AuditFunc) Record(ctx context.Context, id string) error { return f(ctx, id) }

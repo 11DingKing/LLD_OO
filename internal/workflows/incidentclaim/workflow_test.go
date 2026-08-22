@@ -2,17 +2,41 @@ package incidentclaim
 
 import (
 	"context"
+	"sync"
 	"testing"
-	"time"
 )
 
-func TestIncidentClaimHealthyWorkflow(t *testing.T) {
-	r := New()
-	if err := r.Claim(context.Background(), "job", "alice"); err != nil {
+func TestIncidentClaimHasOneConcurrentOwner(t *testing.T) {
+	registry, err := New()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Owner("job") != "alice" {
-		t.Fatal("owner missing")
+	defer registry.Close()
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, owner := range []string{"alice", "bob"} {
+		wg.Add(1)
+		go func(owner string) {
+			defer wg.Done()
+			<-start
+			results <- registry.Claim(context.Background(), "job", owner)
+		}(owner)
 	}
-	_ = time.Second
+	close(start)
+	wg.Wait()
+	close(results)
+	success := 0
+	for err := range results {
+		if err == nil {
+			success++
+		}
+	}
+	owner, readErr := registry.Owner(context.Background(), "job")
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if success != 1 || owner == "" {
+		t.Fatalf("success=%d owner=%q", success, owner)
+	}
 }

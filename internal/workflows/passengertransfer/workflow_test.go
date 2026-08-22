@@ -2,19 +2,26 @@ package passengertransfer
 
 import (
 	"context"
+	"errors"
 	"testing"
-	"time"
 )
 
-func TestPassengerTransferHealthyWorkflow(t *testing.T) {
-	p := New()
-	p.Seed("a", "queued")
-	p.Seed("b", "queued")
-	if err := p.Apply(context.Background(), []Change{{"a", "queued", "active"}, {"b", "queued", "active"}}); err != nil {
+func TestPassengerTransferAppliesAtomically(t *testing.T) {
+	ctx := context.Background()
+	planner, err := New()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if p.State("a") != "active" {
-		t.Fatal("not applied")
+	defer planner.Close()
+	_ = planner.Seed(ctx, "first", "queued")
+	_ = planner.Seed(ctx, "second", "closed")
+	err = planner.Apply(ctx, []Change{{ID: "first", Expected: "queued", Next: "active"}, {ID: "second", Expected: "queued", Next: "active"}})
+	if !errors.Is(err, ErrBatchRejected) {
+		t.Fatalf("batch error=%v", err)
 	}
-	_ = time.Second
+	first, _ := planner.State(ctx, "first")
+	second, _ := planner.State(ctx, "second")
+	if first != "queued" || second != "closed" {
+		t.Fatalf("partial state first=%s second=%s", first, second)
+	}
 }

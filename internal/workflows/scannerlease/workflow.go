@@ -4,39 +4,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 )
 
-var ErrUnavailable = errors.New("安检设备 unavailable")
+var ErrUnavailable = errors.New("resource unavailable")
 
-type Pool struct {
-	token  chan struct{}
-	mu     sync.Mutex
-	leases int
+type Repository interface {
+	Acquire(context.Context, string, string) (func(), error)
+	LeaseCount(context.Context) (int, error)
+	Close() error
 }
+type Processor struct{ repository Repository }
 
-func NewPool() *Pool { p := &Pool{token: make(chan struct{}, 1)}; p.token <- struct{}{}; return p }
-func (p *Pool) Acquire(ctx context.Context) (func(), error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.token:
-		p.mu.Lock()
-		p.leases++
-		p.mu.Unlock()
-		var once sync.Once
-		return func() { once.Do(func() { p.mu.Lock(); p.leases--; p.mu.Unlock(); p.token <- struct{}{} }) }, nil
-	}
-}
-func (p *Pool) Leases() int { p.mu.Lock(); defer p.mu.Unlock(); return p.leases }
-
-type Processor struct{ pool *Pool }
-
-func New(p *Pool) *Processor { return &Processor{pool: p} }
-func (p *Processor) Handle(ctx context.Context, id string, valid bool) error {
-	release, err := p.pool.Acquire(ctx)
+func New() (*Processor, error) {
+	repository, err := openRepository()
 	if err != nil {
-		return err
+		return nil, err
+	}
+	return &Processor{repository: repository}, nil
+}
+func NewWithRepository(repository Repository) *Processor { return &Processor{repository: repository} }
+func (p *Processor) Close() error                        { return p.repository.Close() }
+func (p *Processor) Handle(ctx context.Context, id string, valid bool) error {
+	release, err := p.repository.Acquire(ctx, "primary", id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	defer release()
 	if !valid {
@@ -45,6 +36,6 @@ func (p *Processor) Handle(ctx context.Context, id string, valid bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_ = id
 	return nil
 }
+func (p *Processor) LeaseCount(ctx context.Context) (int, error) { return p.repository.LeaseCount(ctx) }
